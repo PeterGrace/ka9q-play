@@ -1,0 +1,43 @@
+[package]
+name = "ka9q-play"
+version = "0.1.0"
+edition = "2021"
+description = "Qt/QML front-end for listening to ka9q-radio multicast PCM streams via PulseAudio"
+license = "MIT"
+
+[dependencies]
+# Qt bindings via cxx-qt (QML + Quick Controls 2)
+cxx = "1.0"
+cxx-qt = "0.8"
+cxx-qt-lib = { version = "0.8", features = ["qt_gui", "qt_qml"] }
+
+# PulseAudio playback
+libpulse-binding        = "2"
+libpulse-simple-binding = "2"
+
+# Opus codec decode (RTP payload type 96–127 dynamic range)
+opus = "0.3"
+
+# UDP multicast socket helpers (SO_REUSEADDR / multicast join)
+socket2 = { version = "0.5", features = ["all"] }
+
+# IGMPv3 source-specific multicast (IP_ADD_SOURCE_MEMBERSHIP / ip_mreq_source)
+libc = "0.2"
+
+# Error handling
+thiserror = "2"
+anyhow    = "1"
+
+# Structured logging
+tracing            = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[build-dependencies]
+# Drives cxx-qt's C++ codegen and Qt linking
+cxx-qt-build = "0.8"
+
+[profile.release]
+opt-level     = 3
+lto           = true
+codegen-units = 1
+strip         = true
