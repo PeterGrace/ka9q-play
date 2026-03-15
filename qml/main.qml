@@ -46,6 +46,7 @@ ApplicationWindow {
                 Label { text: "Group:" }
                 TextField {
                     id: addrField
+                    text: player.env_group
                     placeholderText: "239.x.x.x or hostname"
                     Layout.fillWidth: true
                     Layout.columnSpan: 3
@@ -56,6 +57,7 @@ ApplicationWindow {
                 Label { text: "Source IP:" }
                 TextField {
                     id: sourceField
+                    text: player.env_source
                     placeholderText: "x.x.x.x or hostname  (blank = any)"
                     Layout.fillWidth: true
                     Layout.columnSpan: 3
@@ -66,6 +68,7 @@ ApplicationWindow {
                 Label { text: "SSRC:" }
                 TextField {
                     id: ssrcField
+                    text: player.env_ssrc
                     placeholderText: "decimal or 0x…  (blank = any)"
                     Layout.fillWidth: true
                     Layout.columnSpan: 3
@@ -75,7 +78,7 @@ ApplicationWindow {
                 Label { text: "Port:" }
                 TextField {
                     id: portField
-                    text: "7355"
+                    text: player.env_port
                     inputMethodHints: Qt.ImhDigitsOnly
                     enabled: !player.connected
                     Layout.preferredWidth: 70
@@ -84,7 +87,7 @@ ApplicationWindow {
                 Label { text: "Rate (Hz):" }
                 TextField {
                     id: rateField
-                    text: "48000"
+                    text: player.env_rate
                     inputMethodHints: Qt.ImhDigitsOnly
                     enabled: !player.connected
                     Layout.preferredWidth: 80
@@ -102,7 +105,7 @@ ApplicationWindow {
                 id: chCombo
                 // Index 0 → 1 channel (mono), index 1 → 2 channels (stereo)
                 model: ["Mono (1)", "Stereo (2)"]
-                currentIndex: 1
+                currentIndex: player.env_channels
                 enabled: !player.connected
             }
 
@@ -111,7 +114,7 @@ ApplicationWindow {
                 id: codecCombo
                 // Index 0 → L16 (raw PCM), index 1 → Opus (compressed)
                 model: ["L16", "Opus"]
-                currentIndex: 0
+                currentIndex: player.env_codec
                 enabled: !player.connected
             }
 

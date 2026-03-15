@@ -226,37 +226,34 @@ pub fn run_receiver(cfg: ReceiverConfig) -> Result<()> {
     let bind_addr: std::net::SocketAddr = format!("0.0.0.0:{port}").parse().unwrap();
     raw.bind(&bind_addr.into()).context("bind UDP socket")?;
 
-    // Two-phase multicast join strategy:
+    // Multicast join strategy:
     //
-    // Phase 1 — IGMPv3 INCLUDE report (when source_addr is known):
-    //   `IP_ADD_SOURCE_MEMBERSHIP` forces the kernel to emit an IGMPv3
-    //   INCLUDE{src} record regardless of the interface's IGMP compat timer.
-    //   This satisfies routers that require IGMPv3 to forward the stream.
+    // When source_addr is supplied we use IP_ADD_SOURCE_MEMBERSHIP (SSM).
+    //   - The kernel emits an IGMPv3 ALLOW_NEW_SOURCES{src} report, which
+    //     satisfies PIM-SSM routers that require IGMPv3 to forward the stream.
+    //   - RFC 4604 §2 mandates the host send an IGMPv3 INCLUDE report even
+    //     when an IGMPv2 querier is present, so the querier version is irrelevant.
+    //   - The kernel installs a source filter so only datagrams from `src`
+    //     are delivered by recv_from; the user-space check in the loop below
+    //     provides a redundant guard.
+    //   - IMPORTANT: do NOT follow this with IP_ADD_MEMBERSHIP for the same
+    //     group on the same socket.  Linux returns EADDRINUSE if you do, because
+    //     the kernel forbids mixing SSM and ASM memberships for the same
+    //     (group, socket) pair.  That error causes run_receiver to return
+    //     immediately, the socket is dropped, and the kernel then sends
+    //     BLOCK_OLD_SOURCES — a leave — as the only IGMPv3 message the router
+    //     ever sees.  No join is ever delivered and the router does not forward.
     //
-    //   HOWEVER, `IP_ADD_SOURCE_MEMBERSHIP` also installs a kernel-level
-    //   source filter that silently drops datagrams from any other source
-    //   before they reach recv_from.  If the stream's actual source IP
-    //   differs even slightly from the supplied address (different NIC,
-    //   NAT, etc.) then recv_from will return 0 packets forever.
-    //
-    // Phase 2 — ASM join for packet delivery:
-    //   After the SSM join, we immediately call `IP_ADD_MEMBERSHIP` (ASM)
-    //   for the same group.  On Linux, adding an ASM membership when an SSM
-    //   membership already exists causes the kernel to promote the socket
-    //   filter to EXCLUDE-mode (any-source), so recv_from now receives ALL
-    //   datagrams destined for the group, not just those from `src`.
-    //   This also triggers a PIM-SM (*,G) join on routers that do not
-    //   support PIM-SSM, which is what forwarded traffic in earlier sessions.
-    //
-    // User-space source filtering in the receive loop then handles the
-    // optional source restriction without losing the IGMPv3 INCLUDE report.
+    // When source_addr is None we fall back to IP_ADD_MEMBERSHIP (ASM).
+    //   - Sends IGMPv2 or IGMPv3 (*,G) depending on the kernel's compat timer.
+    //   - Sufficient for routers that do not require IGMPv3 or PIM-SSM.
     //
     // `AsRawFd` lets us reach the fd for the libc setsockopt(2) call that
-    // socket2 does not expose for SSM.
+    // socket2 does not expose for IP_ADD_SOURCE_MEMBERSHIP.
     use std::os::unix::io::AsRawFd;
 
     if let Some(src) = source_addr {
-        // Phase 1: IGMPv3 INCLUDE{src} — router learns we want this source.
+        // SSM join: kernel sends IGMPv3 ALLOW_NEW_SOURCES{src} to the router.
         // `s_addr` holds the address in network (big-endian) byte order;
         // `from_ne_bytes` reinterprets the octets Ipv4Addr already stores
         // in network order without swapping them.
@@ -270,7 +267,7 @@ pub fn run_receiver(cfg: ReceiverConfig) -> Result<()> {
                 s_addr: u32::from_ne_bytes(src.octets()),
             },
         };
-        info!("Phase 1 — IP_ADD_SOURCE_MEMBERSHIP (IGMPv3 INCLUDE): group={mc_addr} source={src}");
+        info!("SSM join — IP_ADD_SOURCE_MEMBERSHIP (IGMPv3 INCLUDE): group={mc_addr} source={src}");
         // SAFETY: `raw` fd is valid; `mreq_src` is fully initialised and
         // its size matches the expected sockopt length on Linux.
         let rc = unsafe {
@@ -288,21 +285,18 @@ pub fn run_receiver(cfg: ReceiverConfig) -> Result<()> {
                 std::io::Error::last_os_error()
             ));
         }
-        info!("Phase 1 succeeded — IGMPv3 INCLUDE report sent for {mc_addr}");
+        info!("SSM join succeeded — IGMPv3 ALLOW_NEW_SOURCES queued for {mc_addr}");
     } else {
+        // ASM fallback: IP_ADD_MEMBERSHIP sends an IGMPv2/v3 (*,G) report.
         warn!(
-            "No source address — IGMPv3 INCLUDE report skipped for {mc_addr}. \
-             If the router requires IGMPv3, populate the Source IP field."
+            "No source address supplied — using ASM join (IP_ADD_MEMBERSHIP) for {mc_addr}. \
+             This will not work on routers that require IGMPv3 source-specific membership. \
+             Populate the Source IP field to use IGMPv3 SSM."
         );
+        raw.join_multicast_v4(&mc_addr, &Ipv4Addr::UNSPECIFIED)
+            .context("IP_ADD_MEMBERSHIP")?;
+        info!("ASM join succeeded for {mc_addr}");
     }
-
-    // Phase 2: ASM join — promotes socket filter to EXCLUDE-mode so all
-    // datagrams for the group reach recv_from, and triggers (*,G) PIM-SM
-    // forwarding on routers that do not run PIM-SSM.
-    info!("Phase 2 — IP_ADD_MEMBERSHIP (ASM): group={mc_addr} iface=INADDR_ANY");
-    raw.join_multicast_v4(&mc_addr, &Ipv4Addr::UNSPECIFIED)
-        .context("IP_ADD_MEMBERSHIP")?;
-    info!("Phase 2 succeeded — ASM join active, group={mc_addr} visible in `ip maddr show`");
 
     // Convert socket2::Socket → std::net::UdpSocket (transfers the fd;
     // no copies, no syscalls).  All remaining socket operations use the std
@@ -315,6 +309,28 @@ pub fn run_receiver(cfg: ReceiverConfig) -> Result<()> {
         .context("set read timeout")?;
 
     info!("Listening on {mc_addr}:{port} (rate={sample_rate} Hz, ch={channels}, codec={codec:?})");
+
+    // Dump kernel multicast membership state so it's visible in the log.
+    // `ip maddr show` lists every group the kernel has joined per interface;
+    // if 239.x.x.x doesn't appear here the kernel join failed silently.
+    // This runs once at startup and is cheap.
+    match std::process::Command::new("ip").args(["maddr", "show"]).output() {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            // Filter to lines containing our group so the log stays concise.
+            let relevant: Vec<&str> = text
+                .lines()
+                .filter(|l| l.contains(&mc_addr.to_string()) || l.starts_with([' ', '\t']))
+                .collect();
+            if relevant.is_empty() {
+                // Print everything if the group wasn't found — unexpected.
+                info!("ip maddr show (full — group not found!):\n{text}");
+            } else {
+                info!("ip maddr show (excerpt):\n{}", relevant.join("\n"));
+            }
+        }
+        Err(e) => debug!("Could not run `ip maddr show`: {e}"),
+    }
 
     // ── PulseAudio simple stream ──────────────────────────────────────────
     //

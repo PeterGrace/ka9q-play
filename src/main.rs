@@ -46,6 +46,11 @@ pub unsafe extern "C" fn ka9q_qt_log(level: i32, msg: *const std::ffi::c_char) {
 // ── Entry point ──────────────────────────────────────────────────────────────
 
 fn main() {
+    // Load .env (if present) before anything else so env vars are available
+    // to Qt property defaults and tracing configuration.  Silently ignored
+    // when the file does not exist (typical in production).
+    dotenvy::dotenv().ok();
+
     // Initialise structured logging; RUST_LOG controls the filter level.
     // Default to "info" if the variable is not set.
     tracing_subscriber::fmt()

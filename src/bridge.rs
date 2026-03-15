@@ -61,19 +61,43 @@ fn resolve_ipv4(host: &str) -> Result<Ipv4Addr, String> {
 
 /// Private state stored inside the QObject.
 ///
-/// Fields named `connected`, `volume`, and `status` are **Qt properties**
-/// managed by cxx-qt (the bridge's `#[qproperty]` annotations create
-/// auto-generated Rust getter/setter methods and Qt `*Changed` signals).
+/// Fields named `connected`, `volume`, `status`, and the `env_*` series are
+/// **Qt properties** managed by cxx-qt (the bridge's `#[qproperty]`
+/// annotations create auto-generated Rust getter/setter methods and Qt
+/// `*Changed` signals).
+///
+/// The `env_*` properties are populated once at construction from environment
+/// variables (loaded from `.env` by `dotenvy` before `main` creates Qt
+/// objects).  They are written to QML text-field `text:` bindings as initial
+/// values and are never mutated after that.
 ///
 /// All other fields are invisible to Qt and hold the receiver-thread handles.
 pub struct KaRadioPlayerRust {
-    // ── Qt properties (kept in sync by cxx-qt's generated setters) ────────
+    // ── Qt properties: runtime state ──────────────────────────────────────
     /// `true` while the background receiver thread is running.
     pub connected: bool,
     /// Playback volume, 0.0 = silence, 1.0 = full scale.
     pub volume: f32,
     /// Human-readable connection state / error message shown in the UI.
     pub status: cxx_qt_lib::QString,
+
+    // ── Qt properties: initial UI values from .env ────────────────────────
+    /// Default multicast group address (KA9Q_GROUP).
+    pub env_group: cxx_qt_lib::QString,
+    /// Default IGMPv3 source IP (KA9Q_SOURCE).
+    pub env_source: cxx_qt_lib::QString,
+    /// Default SSRC filter (KA9Q_SSRC).
+    pub env_ssrc: cxx_qt_lib::QString,
+    /// Default UDP port as a display string (KA9Q_PORT, fallback "7355").
+    pub env_port: cxx_qt_lib::QString,
+    /// Default sample rate as a display string (KA9Q_RATE, fallback "48000").
+    pub env_rate: cxx_qt_lib::QString,
+    /// Default channels ComboBox index: 0 = Mono, 1 = Stereo
+    /// (KA9Q_CHANNELS accepts "1" or "2", fallback Stereo).
+    pub env_channels: i32,
+    /// Default codec ComboBox index: 0 = L16, 1 = Opus
+    /// (KA9Q_CODEC accepts "l16" or "opus", fallback L16).
+    pub env_codec: i32,
 
     // ── Internal receiver-thread management (not exposed to Qt) ───────────
     /// Set to `true` to ask the receiver thread to exit.
@@ -85,13 +109,65 @@ pub struct KaRadioPlayerRust {
     recv_thread: Option<JoinHandle<()>>,
 }
 
+/// Read a single env var and convert it to a `QString`, returning an empty
+/// `QString` if the variable is unset or not valid UTF-8.
+fn env_qstring(var: &str) -> cxx_qt_lib::QString {
+    cxx_qt_lib::QString::from(
+        std::env::var(var)
+            .unwrap_or_default()
+            .as_str(),
+    )
+}
+
 impl Default for KaRadioPlayerRust {
     fn default() -> Self {
         let initial_volume = 1.0_f32;
+
+        // Channels: env var holds the channel count ("1" or "2");
+        // map to ComboBox index (0 = Mono, 1 = Stereo), default Stereo.
+        let env_channels: i32 = std::env::var("KA9Q_CHANNELS")
+            .ok()
+            .and_then(|s| match s.trim() {
+                "1" => Some(0),
+                "2" => Some(1),
+                _ => None,
+            })
+            .unwrap_or(1);
+
+        // Codec: env var holds "l16" or "opus" (case-insensitive);
+        // map to ComboBox index (0 = L16, 1 = Opus), default L16.
+        let env_codec: i32 = std::env::var("KA9Q_CODEC")
+            .ok()
+            .and_then(|s| match s.trim().to_lowercase().as_str() {
+                "l16" | "0" => Some(0),
+                "opus" | "1" => Some(1),
+                _ => None,
+            })
+            .unwrap_or(0);
+
+        // Port and rate: use env var string directly or supply the default.
+        let env_port = cxx_qt_lib::QString::from(
+            std::env::var("KA9Q_PORT")
+                .unwrap_or_else(|_| "7355".to_owned())
+                .as_str(),
+        );
+        let env_rate = cxx_qt_lib::QString::from(
+            std::env::var("KA9Q_RATE")
+                .unwrap_or_else(|_| "48000".to_owned())
+                .as_str(),
+        );
+
         Self {
             connected: false,
             volume: initial_volume,
             status: cxx_qt_lib::QString::from("Idle"),
+            env_group: env_qstring("KA9Q_GROUP"),
+            env_source: env_qstring("KA9Q_SOURCE"),
+            env_ssrc: env_qstring("KA9Q_SSRC"),
+            env_port,
+            env_rate,
+            env_channels,
+            env_codec,
             stop_flag: Arc::new(AtomicBool::new(false)),
             volume_atomic: Arc::new(AtomicU32::new(initial_volume.to_bits())),
             recv_thread: None,
@@ -122,12 +198,22 @@ pub mod ffi {
 
     // #[qml_element] registers the type so QML can instantiate it as `KaRadioPlayer { }`.
     // Each #[qproperty] generates getter, setter, and a *Changed Qt signal.
+    //
+    // The env_* properties carry initial field values loaded from .env at
+    // startup; they are read-only from QML's perspective and never mutated.
     extern "RustQt" {
         #[qobject]
         #[qml_element]
         #[qproperty(bool, connected)]
         #[qproperty(f32, volume)]
         #[qproperty(QString, status)]
+        #[qproperty(QString, env_group)]
+        #[qproperty(QString, env_source)]
+        #[qproperty(QString, env_ssrc)]
+        #[qproperty(QString, env_port)]
+        #[qproperty(QString, env_rate)]
+        #[qproperty(i32, env_channels)]
+        #[qproperty(i32, env_codec)]
         type KaRadioPlayer = super::KaRadioPlayerRust;
     }
 
